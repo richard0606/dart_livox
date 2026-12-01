@@ -1,3 +1,5 @@
+# 示例文件：推荐用 `sudo tools/register_service.sh` 自动生成（按当前用户与仓库路径填充）。
+# 手动安装时必须改三处：User=、Environment=HOME=、ExecStart=（本文件默认按 ~/ws_livox 与用户 nuc）。
 [Unit]
 Description=DART Lidar Stack (Livox MID-360 + FAST-LIO + Target Detection)
 After=network-online.target
@@ -10,7 +12,8 @@ Environment=HOME=/home/nuc
 ExecStart=/home/nuc/ws_livox/run_lidar_stack.sh
 Restart=on-failure
 RestartSec=10
-TimeoutStopSec=20
+# 要大于 run_lidar_stack.sh 里停止整组的等待上限（STOP_WAIT_S=8s）+ 兜底清理
+TimeoutStopSec=15
 KillMode=control-group
 StandardOutput=journal
 StandardError=journal
