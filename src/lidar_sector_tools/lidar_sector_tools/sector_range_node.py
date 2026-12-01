@@ -5,6 +5,9 @@
 # 输入默认用 FAST-LIO 的 /cloud_registered_body（已运动补偿，传感器系），
 # 也可换成任何 sensor_msgs/PointCloud2 话题。
 #
+# 目标 = 稠密体素的 26 邻域连通簇（L-03，以前只取单个体素，大目标会被切碎）：
+# 先按 select 选种子体素（nearest / densest），再取种子所在的整个连通分量。
+#
 # 输出 std_msgs/Float32MultiArray（输出话题可配）:
 #   [0] distance_m       目标簇最近点距离
 #   [1] azimuth_deg      方位角 atan2(y, x)
@@ -13,67 +16,74 @@
 #   [6] point_count      簇内点数
 #   [7] cluster_size_m   簇包围盒对角线长度（粗略尺寸）
 # 未找到目标时发布空 data。
+#
+# 参数在 __init__ 里声明一次并缓存（L-04），运行期 ros2 param set 通过回调即时生效。
 
 import math
 
 import numpy as np
 import rclpy
+from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import PointCloud2
 from sensor_msgs_py import point_cloud2
 from std_msgs.msg import Float32MultiArray
 
+from lidar_sector_tools.voxel_cluster import largest_component, unique_voxels, unpack_codes
+
 
 class SectorRangeNode(Node):
+    PARAMS = {
+        'cloud_topic': '/cloud_registered_body',
+        'output_topic': '/lidar/sector_target',
+        'scan_topic': '/lidar/sector_scan',
+        'sector_count': 12,          # >1 时按方位均分扇区，发布每个扇区的最近距离到 scan_topic
+        'az_min_deg': -30.0,
+        'az_max_deg': 30.0,
+        'el_min_deg': -7.0,
+        'el_max_deg': 45.0,
+        'range_min_m': 0.5,
+        'range_max_m': 40.0,
+        'min_height_m': -2.0,        # 目标最低 z（雷达系，向上为正）
+        'voxel_size_m': 0.15,
+        'min_points': 5,
+        # nearest: 最近的稠密体素所在簇；densest: 点数最多的簇（适合找远处大目标）
+        'select': 'densest',
+    }
+
     def __init__(self):
         super().__init__('sector_range')
 
-        self.declare_parameter('cloud_topic', '/cloud_registered_body')
-        self.declare_parameter('output_topic', '/lidar/sector_target')
-        self.declare_parameter('scan_topic', '/lidar/sector_scan')
-        # >1 时按方位均分扇区，发布每个扇区的最近距离到 scan_topic
-        self.declare_parameter('sector_count', 12)
-        self.declare_parameter('az_min_deg', -30.0)
-        self.declare_parameter('az_max_deg', 30.0)
-        self.declare_parameter('el_min_deg', -7.0)
-        self.declare_parameter('el_max_deg', 45.0)
-        self.declare_parameter('range_min_m', 0.5)
-        self.declare_parameter('range_max_m', 40.0)
-        self.declare_parameter('min_height_m', -2.0)   # 目标最低 z（雷达系，向上为正）
-        self.declare_parameter('voxel_size_m', 0.15)
-        self.declare_parameter('min_points', 5)
-        # nearest: 最近的稠密体素；densest: 点数最多的体素（适合找远处大目标）
-        self.declare_parameter('select', 'densest')
-
-        cloud_topic = self.get_parameter('cloud_topic').value
-        output_topic = self.get_parameter('output_topic').value
+        for name, default in self.PARAMS.items():
+            self.declare_parameter(name, default)
+        self.p = {name: self.get_parameter(name).value for name in self.PARAMS}
+        self.add_on_set_parameters_callback(self._on_param)
 
         self.sub = self.create_subscription(
-            PointCloud2, cloud_topic, self.callback, qos_profile_sensor_data)
-        self.pub = self.create_publisher(Float32MultiArray, output_topic, 10)
-        self.scan_pub = self.create_publisher(
-            Float32MultiArray, self.get_parameter('scan_topic').value, 10)
-        self.get_logger().info(f'扇区测距: 订阅 {cloud_topic} -> 发布 {output_topic}')
+            PointCloud2, self.p['cloud_topic'], self.callback, qos_profile_sensor_data)
+        self.pub = self.create_publisher(Float32MultiArray, self.p['output_topic'], 10)
+        self.scan_pub = self.create_publisher(Float32MultiArray, self.p['scan_topic'], 10)
+        self.get_logger().info(
+            f"扇区测距: 订阅 {self.p['cloud_topic']} -> 发布 {self.p['output_topic']}")
 
-    # 每次回调都重新读参数，方便运行期用 ros2 param set 调扇区
-    def _params(self):
-        return dict(
-            az_min=self.get_parameter('az_min_deg').value,
-            az_max=self.get_parameter('az_max_deg').value,
-            el_min=self.get_parameter('el_min_deg').value,
-            el_max=self.get_parameter('el_max_deg').value,
-            r_min=self.get_parameter('range_min_m').value,
-            r_max=self.get_parameter('range_max_m').value,
-            z_min=self.get_parameter('min_height_m').value,
-            voxel=self.get_parameter('voxel_size_m').value,
-            min_pts=self.get_parameter('min_points').value,
-            select=self.get_parameter('select').value,
-            sector_count=int(self.get_parameter('sector_count').value),
-        )
+    def _on_param(self, params):
+        """运行期改参数：话题名不允许，其余直接刷新缓存。"""
+        result = SetParametersResult(successful=True)
+        for prm in params:
+            if prm.name.endswith('_topic'):
+                result.successful = False
+                result.reason = f'{prm.name} 只在启动时生效，运行期不可修改'
+                return result
+        for prm in params:
+            if prm.name in self.p:
+                old = self.p[prm.name]
+                self.p[prm.name] = prm.value
+                self.get_logger().info(f'参数 {prm.name}: {old} -> {prm.value}')
+        return result
 
     def callback(self, msg):
-        p = self._params()
+        p = self.p
         try:
             pts = point_cloud2.read_points_numpy(
                 msg, field_names=('x', 'y', 'z'), skip_nans=True)
@@ -86,7 +96,6 @@ class SectorRangeNode(Node):
             self.publish_empty()
             return
 
-        # read_points_numpy 返回 (N, len(field_names)) 的普通数组
         x = pts[:, 0].astype(np.float64)
         y = pts[:, 1].astype(np.float64)
         z = pts[:, 2].astype(np.float64)
@@ -97,83 +106,61 @@ class SectorRangeNode(Node):
         el = np.degrees(np.arctan2(z, horiz))
 
         mask = (
-            (az >= p['az_min']) & (az <= p['az_max'])
-            & (el >= p['el_min']) & (el <= p['el_max'])
-            & (r >= p['r_min']) & (r <= p['r_max'])
-            & (z >= p['z_min'])
+            (az >= p['az_min_deg']) & (az <= p['az_max_deg'])
+            & (el >= p['el_min_deg']) & (el <= p['el_max_deg'])
+            & (r >= p['range_min_m']) & (r <= p['range_max_m'])
+            & (z >= p['min_height_m'])
         )
         if not np.any(mask):
             self.publish_empty()
             return
 
-        x, y, z, r = x[mask], y[mask], z[mask], r[mask]
+        xyz = np.stack([x[mask], y[mask], z[mask]], axis=1)
 
-        # 分扇区扫描：每个方位扇区独立取最近稠密体素的距离
-        if p['sector_count'] > 1:
-            self.publish_scan(x, y, z, r, p['sector_count'], p['min_pts'], p['voxel'])
+        # 分扇区扫描：每个方位扇区独立取最近稠密簇的距离
+        if int(p['sector_count']) > 1:
+            self.publish_scan(xyz, int(p['sector_count']))
 
-        # 体素聚类：统计每个体素的点数，选最近或最稠密的
-        voxel = np.floor(np.stack([x, y, z], axis=1) / max(p['voxel'], 1e-3)).astype(np.int64)
-        uniq, inverse, counts = np.unique(
-            voxel, axis=0, return_inverse=True, return_counts=True)
-        dense = counts >= p['min_pts']
-        if not np.any(dense):
+        found = self._select_cluster(xyz)
+        if found is None:
             self.publish_empty()
             return
-
-        centers = (uniq + 0.5) * p['voxel']
-        center_r = np.linalg.norm(centers, axis=1)
-
-        if p['select'] == 'nearest':
-            score = np.where(dense, center_r, np.inf)
-            best = int(np.argmin(score))
-        else:
-            score = np.where(dense, counts, -1)
-            best = int(np.argmax(score))
-
-        sel = inverse == best
-        cx, cy, cz = x[sel], y[sel], z[sel]
-
-        nearest_idx = int(np.argmin(r[sel]))
-        dist = float(r[sel][nearest_idx])
-        azimuth = float(math.degrees(math.atan2(cy.mean(), cx.mean())))
-        elevation = float(math.degrees(math.atan2(
-            cz.mean(), math.hypot(cx.mean(), cy.mean()))))
-
-        size = float(np.linalg.norm(
-            [cx.max() - cx.min(), cy.max() - cy.min(), cz.max() - cz.min()]))
+        dist, centroid, info = found
 
         out = Float32MultiArray()
         out.data = [
-            dist, azimuth, elevation,
-            float(cx.mean()), float(cy.mean()), float(cz.mean()),
-            float(len(cx)), size,
+            dist,
+            float(math.degrees(math.atan2(centroid[1], centroid[0]))),
+            float(math.degrees(math.atan2(centroid[2], math.hypot(centroid[0], centroid[1])))),
+            float(centroid[0]), float(centroid[1]), float(centroid[2]),
+            float(info['points']), float(info['bbox_diag']),
         ]
         self.pub.publish(out)
 
-    def publish_scan(self, x, y, z, r, n_sectors, min_pts, voxel):
-        """按方位均分扇区，每区发布最近稠密体素的距离（无目标填 -1）。
-        数组下标 i 对应方位区间 [-180 + i*360/N, -180 + (i+1)*360/N)。"""
-        az = np.degrees(np.arctan2(y, x))
+    def _select_cluster(self, xyz):
+        """稠密体素连通簇 -> 按 select 取目标簇。返回 (最近点距离, 质心, info) 或 None。"""
+        voxel = float(self.p['voxel_size_m'])
+        min_pts = int(self.p['min_points'])
+        codes, counts, inverse = unique_voxels(xyz, voxel)
+        found = largest_component(
+            unpack_codes(codes), counts, min_points=min_pts,
+            select=str(self.p['select']), voxel=voxel)
+        if found is None:
+            return None
+        member, info = found
+        sel = member[inverse]
+        return float(np.linalg.norm(xyz[sel], axis=1).min()), info['centroid'], info
+
+    def publish_scan(self, xyz, n_sectors):
+        """按方位均分扇区，每区发布最近稠密簇的最近点距离（无目标填 -1）。
+        数组下标 i 对应方位区间 [-180 + i*360/N, -180 + (i+1)*360/N]。"""
+        az = np.degrees(np.arctan2(xyz[:, 1], xyz[:, 0]))
         edges = np.linspace(-180.0, 180.0, n_sectors + 1)
         data = []
         for i in range(n_sectors):
             m = (az >= edges[i]) & (az < edges[i + 1])
-            if not np.any(m):
-                data.append(-1.0)
-                continue
-            vx, vy, vz, vr = x[m], y[m], z[m], r[m]
-            vox = np.floor(np.stack([vx, vy, vz], axis=1) / max(voxel, 1e-3)).astype(np.int64)
-            uniq, inverse, counts = np.unique(
-                vox, axis=0, return_inverse=True, return_counts=True)
-            dense = counts >= min_pts
-            if not np.any(dense):
-                data.append(-1.0)
-                continue
-            centers = (uniq + 0.5) * voxel
-            center_r = np.linalg.norm(centers, axis=1)
-            best = int(np.argmin(np.where(dense, center_r, np.inf)))
-            data.append(float(vr[inverse == best].min()))
+            found = self._select_cluster(xyz[m]) if np.any(m) else None
+            data.append(-1.0 if found is None else found[0])
         self.scan_pub.publish(Float32MultiArray(data=data))
 
     def publish_empty(self):

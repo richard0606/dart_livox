@@ -2,16 +2,23 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>lidar_sector_tools</name>
-  <version>0.1.0</version>
-  <description>Livox MID-360 扇区测距与空中目标检测</description>
+  <version>0.2.0</version>
+  <description>Livox MID-360 扇区测距与飞镖空中目标检测（背景扣除、连通簇跟踪、落点预测）</description>
   <maintainer email="rich@todo.todo">rich</maintainer>
   <license>MIT</license>
 
   <depend>rclpy</depend>
+  <!-- dart_lidar_targets 发布 nav_msgs/Path，并用 rcl_interfaces/SetParametersResult 做参数回调 -->
+  <depend>rcl_interfaces</depend>
   <depend>sensor_msgs</depend>
   <depend>sensor_msgs_py</depend>
   <depend>std_msgs</depend>
   <depend>geometry_msgs</depend>
+  <depend>nav_msgs</depend>
+  <!-- 体素编码/连通簇全部基于 numpy，不引入 scipy -->
+  <depend>python3-numpy</depend>
+  <!-- test/ 下 pytest：纯 numpy 的 voxel_cluster 测试 + 用 _ros_stubs 桩跑节点算法层 -->
+  <test_depend>python3-pytest</test_depend>
 
   <export>
     <build_type>ament_python</build_type>

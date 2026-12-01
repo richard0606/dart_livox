@@ -1,43 +1,65 @@
+# dart_lidar_targets 参数（节点内置同样默认值；这里改完重启节点即生效，
+# 运行期可用 ros2 param set /dart_lidar_targets <名> <值> 即时调整，话题名除外）。
+#
+# 坐标约定（L-05）：
+#   body  系：x 前、y 左、z 上，原点在雷达（= /cloud_registered_body）。
+#   world 系：FAST-LIO 里程计系，原点 = FAST-LIO 启动时雷达位姿，z 与重力对齐。
+#   扇区方位/仰角在 body 系筛选（假设雷达固定在发射器上，az_center_deg 即发射方向）；
+#   高度门限 air_min_height_m、跟踪/速度/抛体拟合在 world 系；发布时位置/速度/落点转回 body 系。
 dart_lidar_targets:
   ros__parameters:
-    cloud_topic: /cloud_registered_body
-    world_cloud_topic: /cloud_registered
-    odom_topic: /Odometry
+    # ---- 话题（只读启动值，运行期不可改） ----
+    cloud_topic: /cloud_registered_body      # body 系点云：固定目标检测
+    world_cloud_topic: /cloud_registered     # world 系点云：背景扣除 + 空中目标
+    odom_topic: /Odometry                    # FAST-LIO body->world 里程计
+    fixed_topic: /lidar/fixed_target
+    air_topic: /lidar/air_target
+    path_topic: /lidar/air_path
+    impact_topic: /lidar/impact_point
 
-    # 背景扣除：启动后学习 5 秒静态场景，之后只有新出现的点算动态目标
+    # ---- 背景扣除 ----
+    # 启动后先学 bg_learn_s 秒静态场景（从第一次同时收到 odom + world 点云开始计时，L-02），
+    # 之后只有落在非背景体素里的点才算动态候选。
     use_background: true
     bg_learn_s: 5.0
     bg_voxel_m: 0.25
-    bg_max_voxels: 3000000
+    bg_max_voxels: 3000000                   # 背景体素上限（超过则告警并停止吸收）
+    # 体素连续出现这么多帧后并入背景（0=不更新）。雷达小幅移动后新视角下静止的物体
+    # 会在约 30 帧（~3s@10Hz）后被重新学习；飞行物只停留几帧，达不到阈值。
     bg_update_hits: 30
+    # 连续出现多少帧才确认为动态。命中数按"体素×帧"计（L-01）：一个体素一帧最多 +1，
+    # 不再按点数累加，所以 dynamic_hits=2 表示"连续两帧都看到这个体素"。
     dynamic_hits: 2
-    dynamic_ttl_s: 2.0
+    dynamic_ttl_s: 2.0                       # 动态候选记忆时长
+    # odom 超过这么久没更新就不做世界系处理（FAST-LIO 掉了别拿旧位姿硬算）
+    odom_timeout_s: 1.0
 
-    # 扇区：center 0=雷达正前方，180=反装方向
+    # ---- 扇区（body 系）：center 0=雷达正前方，180=反装方向 ----
     az_center_deg: 0.0
     az_half_width_deg: 30.0
-    el_min_deg: -7.0
+    el_min_deg: -7.0                         # MID-360 垂直 FOV 约 -7°~52°
     el_max_deg: 52.0
 
-    # 固定目标（约 25m 的地面/基地目标）
+    # ---- 固定目标（约 25m 的地面/基地目标，body 系） ----
+    # 目标 = 稠密体素(>=fixed_min_points 点)的 26 邻域连通簇里点数最多的分量（L-03）
     fixed_range_min_m: 18.0
     fixed_range_max_m: 32.0
     fixed_voxel_m: 0.4
     fixed_min_points: 8
 
-    # 空中目标（高于雷达约 6m 的飞行物）
+    # ---- 空中目标（world z 高于雷达约 6m 的飞行物） ----
+    # 高度用 world z：FAST-LIO 以启动位姿为原点，所以这里就是"高于雷达启动高度多少米"
     air_min_height_m: 4.0
     air_max_range_m: 100.0
     air_voxel_m: 0.3
-    air_min_points: 2
-    air_assoc_gate_m: 3.0
-    air_max_age_s: 1.5
-    air_path_len: 60
+    air_min_points: 2                        # 每体素至少多少点才算稠密（参与连通簇）
+    air_assoc_gate_m: 3.0                    # 帧间关联门限（world 系，m）
+    air_max_age_s: 1.5                       # 目标丢失多久清空轨迹
+    air_path_len: 60                         # 轨迹保留帧数
 
-    # 落点预测（抛体拟合，与 z=impact_z_target_m 平面求交）
-    impact_topic: /lidar/impact_point
-    impact_z_target_m: 0.0
-    impact_fit_points: 12
-    impact_min_points: 4
-    impact_max_residual_m: 1.0
+    # ---- 落点预测（抛体拟合，world 系，与 z=impact_z_target_m 平面求交） ----
+    impact_z_target_m: 0.0                   # 目标平面高度（world z）
+    impact_fit_points: 12                    # 参与拟合的最近轨迹点数
+    impact_min_points: 4                     # 最少点数才预测
+    impact_max_residual_m: 1.0               # 拟合残差超过则不发布（0=不过滤）
     gravity: 9.81
